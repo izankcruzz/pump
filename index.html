@@ -754,7 +754,7 @@
                                         class="w-full p-3.5 mt-1 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-orange-200 focus:border-orange-400 font-bold text-lg bg-slate-50 focus:bg-white transition-all"
                                         placeholder="พิมพ์ชื่อ..."><datalist id="debtor-list"></datalist></div>
                                 <div><label class="text-xs font-bold text-slate-400 ml-1">สินค้า</label>
-                                    <div class="relative"><select id="debt-product" onchange="calcDebtPreview()"
+                                    <div class="relative"><select id="debt-product" onchange="onDebtProductChange()"
                                             class="w-full p-3.5 mt-1 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-orange-200 bg-white font-medium text-slate-700 appearance-none">
                                             <option value="">-- เลือกสินค้า --</option>
                                         </select><i
@@ -762,11 +762,11 @@
                                     </div>
                                 </div>
                                 <div class="grid grid-cols-2 gap-4">
-                                    <div><label class="text-xs font-bold text-slate-400 ml-1">ยอดเงิน</label><input
+                                    <div><label id="debt-amount-label" class="text-xs font-bold text-slate-400 ml-1">ยอดเงิน (บาท)</label><input
                                             type="number" id="debt-amount" oninput="calcDebtPreview()"
                                             class="w-full p-3.5 mt-1 border border-orange-200 rounded-xl font-bold text-orange-600 text-xl bg-orange-50/30 text-right outline-none focus:ring-2 focus:ring-orange-100"
                                             placeholder="0">
-                                        <div class="text-right text-[10px] text-orange-400 mt-1 font-bold h-4"
+                                        <div class="text-right text-[10px] text-orange-400 mt-1 font-bold min-h-[16px]"
                                             id="debt-calc-preview"></div>
                                     </div>
                                     <div><label class="text-xs font-bold text-slate-400 ml-1">คนลงบิล</label><input
@@ -3856,21 +3856,60 @@
             renderUnpaidDebts(unpaidDebts || []);
         }
 
+        function isFuelDebtProduct(p) {
+            if (!p) return false;
+            return p.category === 'น้ำมันเชื้อเพลิง' || p.name === 'เบนซิน 95' || p.name === 'ดีเซล';
+        }
+
+        function onDebtProductChange() {
+            const pn = document.getElementById('debt-product').value;
+            const labelEl = document.getElementById('debt-amount-label');
+            const inputEl = document.getElementById('debt-amount');
+            const p = debtProducts.find(x => x.name === pn);
+            if (!p || isFuelDebtProduct(p)) {
+                if (labelEl) labelEl.innerText = 'ยอดเงิน (บาท)';
+                if (inputEl) {
+                    inputEl.placeholder = '0';
+                    inputEl.step = '0.01';
+                }
+            } else {
+                const unitLabel = p.unit || 'ชิ้น';
+                if (labelEl) labelEl.innerText = `จำนวน (${unitLabel})`;
+                if (inputEl) {
+                    inputEl.placeholder = '1';
+                    inputEl.step = '1';
+                    if (!inputEl.value) inputEl.value = '1';
+                }
+            }
+            calcDebtPreview();
+        }
+
         function calcDebtPreview() {
             const pn = document.getElementById('debt-product').value;
-            const amt = parseFloat(document.getElementById('debt-amount').value) || 0;
+            const inputVal = parseFloat(document.getElementById('debt-amount').value) || 0;
             const el = document.getElementById('debt-calc-preview');
-            if (!pn || amt <= 0) { el.innerText = ""; return; }
+            if (!pn || inputVal <= 0) { el.innerText = ""; return; }
             const p = debtProducts.find(x => x.name === pn);
-            if (p && p.price > 0) {
+            if (!p || p.price <= 0) { el.innerText = ""; return; }
+            const unitCost = Number(p.cost) || 0;
+            if (isFuelDebtProduct(p)) {
+                const amt = inputVal;
                 const qty = amt / p.price;
-                const unitLabel = p.category === 'น้ำมันเชื้อเพลิง' ? 'ลิตร' : 'ชิ้น';
-                const unitCost = Number(p.cost) || 0;
                 const costTotal = Math.round(unitCost * qty * 100) / 100;
                 const profit = Math.round((amt - costTotal) * 100) / 100;
                 el.innerText = (showDebtCostBreakdown && unitCost > 0)
-                    ? `≈ ${qty.toFixed(2)} ${unitLabel} (พักทุน ≈ ${costTotal.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ฿ | พักกำไร ≈ ${profit.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ฿)`
-                    : `≈ ${qty.toFixed(2)} ${unitLabel}`;
+                    ? `≈ ${qty.toFixed(2)} ลิตร (พักทุน ≈ ${costTotal.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ฿ | พักกำไร ≈ ${profit.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ฿)`
+                    : `≈ ${qty.toFixed(2)} ลิตร`;
+            } else {
+                const qty = inputVal;
+                const unitLabel = p.unit || 'ชิ้น';
+                const total = Math.round(qty * p.price * 100) / 100;
+                const costTotal = Math.round(unitCost * qty * 100) / 100;
+                const profit = Math.round((total - costTotal) * 100) / 100;
+                const baseText = `รวม ${total.toLocaleString('th-TH', { maximumFractionDigits: 2 })} บาท (${Number(p.price).toLocaleString('th-TH')} ฿/${unitLabel})`;
+                el.innerText = (showDebtCostBreakdown && unitCost > 0)
+                    ? `${baseText} | พักทุน ${costTotal.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ฿ • กำไร ${profit.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ฿`
+                    : baseText;
             }
         }
 
@@ -4160,16 +4199,21 @@
         function submitDebt() {
             const customer = document.getElementById('debt-customer').value;
             const product = document.getElementById('debt-product').value;
-            const amount = document.getElementById('debt-amount').value;
+            const inputVal = parseFloat(document.getElementById('debt-amount').value) || 0;
             const filler = document.getElementById('debt-filler').value;
             const debtDate = (document.getElementById('debt-date') && document.getElementById('debt-date').value) || getLocalIsoDate(new Date());
-            if (!customer || !product || !amount) return alert("กรุณากรอกข้อมูลให้ครบ");
+            if (!customer || !product || inputVal <= 0) return alert("กรุณากรอกข้อมูลให้ครบ");
+            const p = debtProducts.find(x => x.name === product);
+            const isFuel = isFuelDebtProduct(p);
+            const qty = isFuel ? 0 : inputVal;
+            const totalPrice = isFuel ? inputVal : Math.round(inputVal * Number((p && p.price) || 0) * 100) / 100;
+            if (totalPrice <= 0) return alert("ไม่พบราคาขายของสินค้านี้");
             const btn = document.getElementById('btn-debt-save');
             const originalText = btn.innerHTML;
             btn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin mr-2"></i> กำลังบันทึก...';
             btn.disabled = true;
             btn.classList.add('opacity-70', 'cursor-not-allowed');
-            google.script.run.withSuccessHandler((res) => { showSuccess(res || "บันทึกค้างจ่ายเรียบร้อย"); document.getElementById('debt-amount').value = ''; document.getElementById('debt-calc-preview').innerText = ''; loadDebtData(); loadDashboard(); btn.innerHTML = originalText; btn.disabled = false; btn.classList.remove('opacity-70', 'cursor-not-allowed'); }).withFailureHandler(e => { alert("❌ เกิดข้อผิดพลาด: " + e.message); btn.innerHTML = originalText; btn.disabled = false; btn.classList.remove('opacity-70', 'cursor-not-allowed'); }).saveDebtTransaction({ customerName: customer, productName: product, totalPrice: amount, fillerName: filler, qty: 0, debtDate: debtDate });
+            google.script.run.withSuccessHandler((res) => { showSuccess(res || "บันทึกค้างจ่ายเรียบร้อย"); document.getElementById('debt-amount').value = ''; document.getElementById('debt-calc-preview').innerText = ''; onDebtProductChange(); loadDebtData(); loadDashboard(); btn.innerHTML = originalText; btn.disabled = false; btn.classList.remove('opacity-70', 'cursor-not-allowed'); }).withFailureHandler(e => { alert("❌ เกิดข้อผิดพลาด: " + e.message); btn.innerHTML = originalText; btn.disabled = false; btn.classList.remove('opacity-70', 'cursor-not-allowed'); }).saveDebtTransaction({ customerName: customer, productName: product, totalPrice: totalPrice, fillerName: filler, qty: qty, debtDate: debtDate });
         }
         function clearDebt(c) { if (confirm(`เคลียร์หนี้คุณ ${c}?`)) google.script.run.withSuccessHandler(() => { showSuccess("เคลียร์แล้ว"); loadDebtData(); }).clearDebtByCustomer(c); }
 
