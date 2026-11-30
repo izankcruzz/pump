@@ -1551,11 +1551,15 @@
                         </div>
                     </div>
                     <div class="bg-amber-50/70 border-2 border-amber-300 rounded-2xl p-3.5">
-                        <label for="fa-actual-qty" class="text-xs font-bold text-amber-700 uppercase block">2. ยอดที่วัดถังได้จริง (ลิตร)</label>
+                        <div class="flex items-center justify-between gap-2">
+                            <label for="fa-actual-qty" class="text-xs font-bold text-amber-700 uppercase">2. ยอดที่วัดถังได้จริง (ลิตร)</label>
+                            <button type="button" onclick="setFuelAdjustZero()"
+                                class="text-[11px] font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 px-2 py-0.5 rounded-lg transition">หมดถัง (0)</button>
+                        </div>
                         <input type="number" id="fa-actual-qty" step="0.01" min="0"
                             oninput="calcFuelStockAdjustDiff()"
                             class="w-full mt-1 bg-white px-3 py-2 border border-amber-300 rounded-xl text-right font-black text-2xl text-amber-700 focus:ring-2 focus:ring-amber-200 outline-none"
-                            placeholder="0.00">
+                            placeholder="กรอกยอดจริง เช่น 0">
                     </div>
                 </div>
 
@@ -4866,8 +4870,19 @@
             document.getElementById('fuel-stock-adjust-modal').classList.add('hidden');
         }
 
+        function setFuelAdjustZero() {
+            const actualEl = document.getElementById('fa-actual-qty');
+            if (actualEl) {
+                actualEl.value = '0';
+                actualEl.focus();
+            }
+            calcFuelStockAdjustDiff();
+        }
+
         function selectFuelAdjustType(type) {
-            currentFuelAdjustType = type === 'diesel' ? 'diesel' : 'gas95';
+            const nextType = type === 'diesel' ? 'diesel' : 'gas95';
+            const changedType = currentFuelAdjustType !== nextType;
+            currentFuelAdjustType = nextType;
             const btnGas = document.getElementById('fa-type-gas95');
             const btnDiesel = document.getElementById('fa-type-diesel');
             if (btnGas && btnDiesel) {
@@ -4886,8 +4901,8 @@
                 sysEl.innerText = sysQty.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 3 });
             }
             const actualEl = document.getElementById('fa-actual-qty');
-            if (actualEl) {
-                actualEl.value = sysQty.toFixed(2);
+            if (actualEl && (changedType || actualEl.value === sysQty.toFixed(2))) {
+                actualEl.value = '';
             }
             calcFuelStockAdjustDiff();
         }
@@ -4963,6 +4978,10 @@
             }
             const sysQty = Number(fuelItem.stock || 0);
             const diff = actualQty - sysQty;
+            if (Math.abs(diff) < 0.0005) {
+                alert(`ยอดที่กรอก (${actualQty.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 3 })} ลิตร) เท่ากับยอดในระบบเดิมอยู่แล้ว\nกรุณากรอกยอดที่วัดถังได้จริงใหม่ก่อนกดบันทึก (เช่น 0 ถ้าหมดถัง)`);
+                return;
+            }
             const note = (document.getElementById('fa-note')?.value || '').trim();
             const diffText = `${diff > 0 ? '+' : ''}${diff.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 3 })} ลิตร`;
 
