@@ -1,9 +1,10 @@
 (function () {
-  window.POS_SUPABASE_ADAPTER_VERSION = "2026-11-18-debt-date-v98";
+  window.POS_SUPABASE_ADAPTER_VERSION = "2026-12-23-business-date-v99";
   console.info("POS Supabase adapter", window.POS_SUPABASE_ADAPTER_VERSION);
 
   const STORAGE_URL = "POS_SUPABASE_URL";
   const STORAGE_KEY = "POS_SUPABASE_ANON_KEY";
+  const STORAGE_BIZ_DATE = "POS_ACTIVE_BUSINESS_DATE";
   const SUPABASE_LOGO_URL = "https://supabase.com/dashboard/img/supabase-logo.svg";
   const FUEL_CATEGORY = "น้ำมันเชื้อเพลิง";
   const FUEL_NAMES = ["เบนซิน 95", "ดีเซล"];
@@ -11,6 +12,16 @@
 
   let client = null;
   let latestPurchaseHistory = [];
+  let cachedBusinessDate = (() => {
+    try {
+      const saved = String(localStorage.getItem(STORAGE_BIZ_DATE) || "").trim();
+      return /^\d{4}-\d{2}-\d{2}$/.test(saved) ? saved : null;
+    } catch (_err) {
+      return null;
+    }
+  })();
+  let lastBusinessDateSyncAt = 0;
+  let businessDateMigrationPending = false;
   let authReadyResolve;
   let authReadyReject;
   let authReady = new Promise((resolve, reject) => {
@@ -195,6 +206,129 @@
     }).format(d);
   }
 
+  function realBkkDate() {
+    return bkkDate();
+  }
+
+  function activeBusinessDate() {
+    const realDay = realBkkDate();
+    if (cachedBusinessDate && /^\d{4}-\d{2}-\d{2}$/.test(cachedBusinessDate) && cachedBusinessDate > realDay) {
+      return cachedBusinessDate;
+    }
+    return realDay;
+  }
+
+  function activeBusinessIso() {
+    const realDay = realBkkDate();
+    const bizDay = activeBusinessDate();
+    if (bizDay <= realDay) return new Date().toISOString();
+    const now = new Date();
+    const bkkParts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Bangkok",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false
+    }).formatToParts(now);
+    const hh = Number((bkkParts.find(p => p.type === "hour") || {}).value || 0);
+    const mm = Number((bkkParts.find(p => p.type === "minute") || {}).value || 0);
+    const ss = Number((bkkParts.find(p => p.type === "second") || {}).value || 0);
+    const offsetMs = (hh * 3600) + (mm * 60) + ss;
+    const baseMs = new Date(`${bizDay}T00:00:00.000+07:00`).getTime();
+    return new Date(baseMs + offsetMs).toISOString();
+  }
+
+  function buildBusinessDateState() {
+    const calendarDate = realBkkDate();
+    const businessDate = activeBusinessDate();
+    return {
+      businessDate,
+      calendarDate,
+      isNextDay: businessDate > calendarDate,
+      nextDate: addDays(calendarDate, 1),
+      migrationPending: businessDateMigrationPending
+    };
+  }
+
+  function persistLocalBusinessDate(dateStr, emit = true) {
+    const realDay = realBkkDate();
+    const normalized = dateStr && /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr).trim()) && String(dateStr).trim() > realDay
+      ? String(dateStr).trim()
+      : null;
+    const prev = cachedBusinessDate;
+    cachedBusinessDate = normalized;
+    try {
+      if (normalized) localStorage.setItem(STORAGE_BIZ_DATE, normalized);
+      else localStorage.removeItem(STORAGE_BIZ_DATE);
+    } catch (_err) {}
+    if (emit && prev !== normalized && typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(new CustomEvent("pos:business-date-changed", { detail: buildBusinessDateState() }));
+    }
+  }
+
+  async function syncBusinessDateFromDb(db, force = false) {
+    if (!db) return buildBusinessDateState();
+    if (!force && lastBusinessDateSyncAt > 0 && (Date.now() - lastBusinessDateSyncAt) < 15000) {
+      return buildBusinessDateState();
+    }
+    try {
+      const { data, error } = await db
+        .from("app_settings")
+        .select("value")
+        .eq("key", "active_business_date")
+        .maybeSingle();
+      if (error) {
+        const msg = String(error.message || error.code || "");
+        if (msg.includes("app_settings") || msg.includes("42P01") || msg.includes("PGRST205")) {
+          businessDateMigrationPending = true;
+          lastBusinessDateSyncAt = Date.now();
+          return buildBusinessDateState();
+        }
+        throw error;
+      }
+      businessDateMigrationPending = false;
+      lastBusinessDateSyncAt = Date.now();
+      persistLocalBusinessDate(data && data.value ? data.value : null, true);
+      return buildBusinessDateState();
+    } catch (err) {
+      console.warn("syncBusinessDateFromDb warning", err);
+      return buildBusinessDateState();
+    }
+  }
+
+  async function getBusinessDateState(force = true) {
+    const db = await ensureReady();
+    return syncBusinessDateFromDb(db, force);
+  }
+
+  async function setBusinessDate(targetDate) {
+    const db = await ensureReady();
+    const cleanDate = targetDate && /^\d{4}-\d{2}-\d{2}$/.test(String(targetDate).trim())
+      ? String(targetDate).trim()
+      : null;
+    const { data, error } = await db.rpc("app_set_business_date", { p_date: cleanDate });
+    if (error) {
+      const msg = String(error.message || error.code || "");
+      if (msg.includes("app_set_business_date") || msg.includes("app_settings") || msg.includes("42883") || msg.includes("PGRST202")) {
+        businessDateMigrationPending = true;
+        throw new Error("กรุณารันไฟล์ SQL migration (supabase/business_date_migration.sql) ใน Supabase SQL Editor ก่อนใช้งานปุ่มขึ้นวันใหม่");
+      }
+      throw error;
+    }
+    businessDateMigrationPending = false;
+    lastBusinessDateSyncAt = Date.now();
+    persistLocalBusinessDate(data || cleanDate, true);
+    return buildBusinessDateState();
+  }
+
+  async function advanceBusinessDate() {
+    return setBusinessDate(addDays(realBkkDate(), 1));
+  }
+
+  async function resetBusinessDate() {
+    return setBusinessDate(null);
+  }
+
   function normalizeDebtCustomer(value) {
     return String(value || "").trim().toLowerCase();
   }
@@ -329,6 +463,11 @@
     if (!data.session) {
       showLogin();
       throw new Error("กรุณา login");
+    }
+    if (lastBusinessDateSyncAt === 0) {
+      await syncBusinessDateFromDb(client, true);
+    } else if ((Date.now() - lastBusinessDateSyncAt) >= 30000) {
+      syncBusinessDateFromDb(client, false).catch(() => {});
     }
     return client;
   }
@@ -611,7 +750,7 @@
       lastData["ดีเซล"].digi = Number(dieselLog.meter_end || 0);
     }
 
-    const today = bkkDate();
+    const today = activeBusinessDate();
     const { data: debts, error: debtError } = await db.from("debts").select("*").gte("debt_at", `${today}T00:00:00+07:00`).lte("debt_at", `${today}T23:59:59+07:00`).neq("status", "void");
     if (debtError) throw debtError;
     const todayDebt = { "ดีเซล": 0, "เบนซิน 95": 0 };
@@ -665,12 +804,16 @@
     const rows = await productRows();
     const byName = Object.fromEntries(rows.map(row => [row.name, row]));
     const insertWalletEntry = async entry => {
-      const { error } = await db.from("capital_wallet_entries").insert(entry);
+      const { error } = await db.from("capital_wallet_entries").insert({
+        tx_at: activeBusinessIso(),
+        ...entry
+      });
       if (error) throw error;
     };
     for (const item of items || []) {
       if (item.type === "cashExpense" || item.type === "capitalExpense") {
         const { error } = await db.from("expenses").insert({
+          spent_at: activeBusinessIso(),
           title: item.productName,
           amount: Number(item.totalPrice || item.pricePerUnit || 0),
           note: "จากจัดการสต็อก",
@@ -718,6 +861,7 @@
     const txType = ["deposit", "adjust"].includes(form.type) ? form.type : "deposit";
     if (amount <= 0) throw new Error("จำนวนเงินต้องมากกว่า 0");
     const { error } = await db.from("capital_wallet_entries").insert({
+      tx_at: activeBusinessIso(),
       tx_type: txType,
       amount,
       note: form.note || (txType === "deposit" ? "ฝากเงินทุนล่วงหน้า" : "ปรับยอดเงินฝากทุน")
@@ -729,7 +873,7 @@
   async function saveCapitalBalanceReset(form) {
     const db = await ensureReady();
     const amount = Number(form.amount || 0);
-    const entryDate = String(form.entryDate || bkkDate()).slice(0, 10);
+    const entryDate = String(form.entryDate || activeBusinessDate()).slice(0, 10);
     const note = String(form.note || "").trim();
     if (amount < 0) throw new Error("capital balance must not be negative");
     if (!/^\d{4}-\d{2}-\d{2}$/.test(entryDate)) throw new Error("invalid reset date");
@@ -751,7 +895,7 @@
   async function saveCapitalMovement(form) {
     const db = await ensureReady();
     const amount = Number(form.amount || 0);
-    const entryDate = String(form.entryDate || bkkDate()).slice(0, 10);
+    const entryDate = String(form.entryDate || activeBusinessDate()).slice(0, 10);
     const direction = form.direction === "out" ? "out" : "in";
     const note = String(form.note || "").trim();
     if (amount <= 0) throw new Error("capital movement amount must be greater than zero");
@@ -821,7 +965,7 @@
     const customerName = String((form && form.customerName) || "").trim();
     const fillerName = String((form && form.fillerName) || "").trim();
     const debtDate = String((form && form.debtDate) || "").trim().slice(0, 10);
-    const today = bkkDate();
+    const today = activeBusinessDate();
 
     if (!debtDate || debtDate === today) {
       const { error } = await db.rpc("app_create_debt", {
@@ -976,7 +1120,7 @@
       throw new Error("ยอดชำระเกินยอดรวมของบิลที่เลือก");
     }
 
-    const nowIso = new Date().toISOString();
+    const nowIso = activeBusinessIso();
     const { error: paymentInsertError } = await db.from("debt_payments").insert({
       customer_name: customerName,
       amount: payAmount,
@@ -1040,6 +1184,7 @@
   async function saveGeneralExpense(form) {
     const db = await ensureReady();
     const { error } = await db.from("expenses").insert({
+      spent_at: activeBusinessIso(),
       title: form.title,
       amount: Number(form.amount || 0),
       note: form.note || null,
@@ -1053,14 +1198,14 @@
     const db = await ensureReady();
     const rows = await productRows();
     const productByName = Object.fromEntries(rows.map(row => [row.name, row]));
-    let from = bkkDate();
-    let to = bkkDate();
+    let from = activeBusinessDate();
+    let to = activeBusinessDate();
     if (period === "month") {
       const monthMatch = String(customDate || "").match(/^(\d{4})-(\d{2})/);
       const base = customDate && !monthMatch ? new Date(customDate) : new Date();
       const y = monthMatch ? Number(monthMatch[1]) : base.getFullYear();
       const m = monthMatch ? Number(monthMatch[2]) : base.getMonth() + 1;
-      const today = bkkDate();
+      const today = activeBusinessDate();
       const monthEnd = ymd(y, m, new Date(y, m, 0).getDate());
       from = ymd(y, m, 1);
       to = from <= today && today <= monthEnd ? today : monthEnd;
@@ -1079,7 +1224,7 @@
     const [profitYear, profitMonth] = monthKey.split("-").map(Number);
     const profitMonthStart = ymd(profitYear, profitMonth, 1);
     const profitMonthEnd = ymd(profitYear, profitMonth, new Date(profitYear, profitMonth, 0).getDate());
-    const todayForProfit = bkkDate();
+    const todayForProfit = activeBusinessDate();
     const profitMonthTo = profitMonthStart <= todayForProfit && todayForProfit <= profitMonthEnd ? todayForProfit : profitMonthEnd;
     const profitMonthStartTs = `${profitMonthStart}T00:00:00+07:00`;
     const profitMonthEndTs = `${profitMonthTo}T23:59:59+07:00`;
@@ -1940,7 +2085,7 @@
 
   async function getFuelTestHistory() {
     const db = await ensureReady();
-    const today = bkkDate();
+    const today = activeBusinessDate();
     const { data, error } = await db.from("fuel_tests").select("*").gte("tested_at", `${today}T00:00:00+07:00`).lte("tested_at", `${today}T23:59:59+07:00`).order("tested_at", { ascending: false });
     if (error) throw error;
     return (data || []).map(row => ({
@@ -2145,7 +2290,7 @@
     const db = await ensureReady();
     const table = type === "expense" ? "expenses" : type === "stock" ? "purchases" : type === "debt" ? "debts" : "sales";
     const dateCol = table === "expenses" ? "spent_at" : table === "purchases" ? "purchased_at" : table === "debts" ? "debt_at" : "sold_at";
-    const today = bkkDate();
+    const today = activeBusinessDate();
     const { data, error } = await db
       .from(table)
       .select("*")
@@ -2483,6 +2628,10 @@
     getRecentHistory,
     updateHistoryRow,
     deleteHistoryRow,
+    getBusinessDateState,
+    setBusinessDate,
+    advanceBusinessDate,
+    resetBusinessDate,
     recalculateFuelStockFromSheets,
     DailyReportToLineFlex
   };
@@ -2558,6 +2707,15 @@
   }
 
   window.google = { script: { run: runner() } };
-  window.posSupabaseAdapter = { initAuth, showLogin, debugArchiveBalances, debugFuelLogData };
+  window.posSupabaseAdapter = {
+    initAuth,
+    showLogin,
+    debugArchiveBalances,
+    debugFuelLogData,
+    getActiveBusinessDate: activeBusinessDate,
+    getBusinessDateState,
+    advanceBusinessDate,
+    resetBusinessDate
+  };
   document.addEventListener("DOMContentLoaded", initAuth);
 })();
